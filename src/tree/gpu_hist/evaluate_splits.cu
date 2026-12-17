@@ -266,8 +266,8 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   auto const &node = nodes[nidx_in_set];
   decltype(sorted_idx) node_sorted_idx;
   if (!sorted_idx.empty()) {
-    node_sorted_idx = sorted_idx.subspan(nidx_in_set * shared.n_total_bins_per_target,
-                                         shared.n_total_bins_per_target);
+    node_sorted_idx =
+        sorted_idx.subspan(shared.SortedIdxOffset(nidx_in_set), shared.n_total_bins_per_target);
   }
   // Features are sampled, some blocks may not have any feature to work on.
   auto fidx_in_set = blockIdx.x % n_features;
@@ -465,8 +465,8 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     split_sum = d_split_sums.subspan(static_cast<std::size_t>(input.nidx) * n_targets, n_targets);
     common::Span<bst_bin_t const> node_sorted_idx;
     if (split.kind == SplitKind::kPartition) {
-      auto n_bins = shared.n_total_bins_per_target;
-      node_sorted_idx = d_sorted_idx.subspan(nidx_in_set * n_bins, n_bins);
+      node_sorted_idx =
+          d_sorted_idx.subspan(shared.SortedIdxOffset(nidx_in_set), shared.n_total_bins_per_target);
     }
     RestoreBest<kBlockThreads>(input, shared.n_total_bins_per_target, split, begin,
                                shared.feature_segments[fidx + 1], node_sorted_idx.data(),
@@ -509,7 +509,20 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   Grow(&this->split_sums_, max_nidx, n_targets);
   Grow(&this->split_cats_, max_nidx, this->node_cat_storage_size_);
 
-  auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
+  common::Span<bst_bin_t const> d_sorted_idx;
+  if (shared_inputs.param.cat_order_per_tree && !this->feature_idx_.empty()) {
+    // The order is sorted with the root node and reused by the rest of the tree.
+    if (max_nidx == RegTree::kRoot) {
+      CHECK_EQ(n_nodes, 1) << "The root node must be evaluated alone.";
+      this->SortHistogram(ctx, d_inputs, shared_inputs);
+      this->tree_order_ready_ = true;
+    }
+    CHECK(this->tree_order_ready_)
+        << "The root node must be evaluated before the other nodes when `cat_order=tree`.";
+    d_sorted_idx = dh::ToSpan(this->sorted_idx_);
+  } else {
+    d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
+  }
 
   // Find the best split for each feature. Empty workers in distributed training have no
   // feature and produce no valid split.

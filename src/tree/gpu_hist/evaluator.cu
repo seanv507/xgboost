@@ -30,6 +30,7 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::Span<std::uint32_t cons
   this->tree_evaluator_ =
       std::make_unique<TreeEvaluator>(param, n_features, ctx->Device(), n_targets);
   this->feature_idx_.clear();
+  this->tree_order_ready_ = false;
   if (!has_categorical || feature_types.empty()) {
     return;
   }
@@ -46,6 +47,9 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::Span<std::uint32_t cons
                        return n_cats > 0 && !common::UseOneHot(n_cats, max_cat_to_onehot);
                      });
   if (has_partition_splits) {
+    CHECK(n_targets == 1 || param.cat_order != TrainParam::kTree)
+        << "`cat_order=tree` is not yet supported by the multi-target GPU hist evaluator when "
+           "partition-based categorical splits are used.";
     this->feature_idx_.resize(n_total_bins);
     auto it = dh::make_counting_iterator<bst_bin_t>(0);
     thrust::transform(ctx->CUDACtx()->CTP(), it, it + n_total_bins, this->feature_idx_.begin(),

@@ -101,6 +101,85 @@ TEST_F(TestPartitionBasedSplit, CPUHist) {
   ASSERT_FLOAT_EQ(entries[0].split.loss_chg, best_score_);
 }
 
+TEST_F(TestPartitionBasedSplit, CPUHistCatOrderTree) {
+  Context ctx;
+  param_.UpdateAllowUnknown(Args{{"cat_order", "tree"}});
+  std::vector<FeatureType> ft{FeatureType::kCategorical};
+  auto sampler = std::make_shared<common::ColumnSampler>();
+  HistEvaluator evaluator{&ctx, &param_, info_, sampler};
+  evaluator.InitRoot(GradStats{total_gpair_});
+  std::vector<CPUExpandEntry> entries(1);
+  evaluator.EvaluateSplits(hist_, cuts_, {ft}, &entries);
+  // The order is computed with the root node, so it's the same as the per-node one.
+  ASSERT_FLOAT_EQ(entries[0].split.loss_chg, best_score_);
+
+  // Evaluate a child node with a different histogram. The candidates should be limited to
+  // the partitions that are contiguous in the order of the root.
+  hist_.AllocateHistograms({1});
+  auto root_hist = hist_[0];
+  auto child_hist = hist_[1];
+  SimpleLCG lcg;
+  lcg.Seed(7);
+  SimpleRealUniformDistribution<double> grad_dist{-4.0, 4.0};
+  SimpleRealUniformDistribution<double> hess_dist{0.5, 4.0};
+  GradientPairPrecise child_sum;
+  for (auto &e : child_hist) {
+    e = GradientPairPrecise{grad_dist(&lcg), hess_dist(&lcg)};
+    child_sum += e;
+  }
+  CPUExpandEntry split_root{0, 0};
+  split_root.split.loss_chg = 1.0f;
+  split_root.split.left_sum = {child_sum};
+  split_root.split.right_sum = {total_gpair_ - child_sum};
+  RegTree tree;
+  evaluator.ApplyTreeSplit(split_root, &tree);
+
+  std::vector<CPUExpandEntry> child_entries{CPUExpandEntry{tree[0].LeftChild(), 1}};
+  ASSERT_EQ(child_entries.front().nid, 1);
+  evaluator.EvaluateSplits(hist_, cuts_, {ft}, &child_entries);
+
+  // Enumerate the prefixes of the root order using the statistics of the child.
+  TreeEvaluator tree_evaluator{param_, 1, DeviceOrd::CPU(), 1u};
+  auto eval = tree_evaluator.GetEvaluator();
+  std::vector<std::size_t> root_order(n_bins_);
+  std::iota(root_order.begin(), root_order.end(), 0);
+  std::stable_sort(root_order.begin(), root_order.end(), [&](std::size_t l, std::size_t r) {
+    return eval.CalcWeightCat(root_hist[l]) < eval.CalcWeightCat(root_hist[r]);
+  });
+  auto parent_gain = eval.CalcGain(1, param_, GradStats{child_sum});
+  float best_child_score = -std::numeric_limits<float>::infinity();
+  GradientPairPrecise prefix;
+  for (std::size_t i = 0; i + 1 < n_bins_; ++i) {
+    prefix += child_hist[root_order[i]];
+    auto rest = child_sum - prefix;
+    auto score = eval.CalcSplitGain(param_, 1, 0, GradStats{prefix}, GradStats{rest}) - parent_gain;
+    best_child_score = std::max(best_child_score, score);
+  }
+  ASSERT_TRUE(child_entries.front().split.is_cat);
+  ASSERT_NEAR(child_entries.front().split.loss_chg, best_child_score, 1e-5);
+}
+
+TEST_F(TestPartitionBasedSplit, CPUHistCatOrderTreeNoRoot) {
+  Context ctx;
+  param_.UpdateAllowUnknown(Args{{"cat_order", "tree"}});
+  std::vector<FeatureType> ft{FeatureType::kCategorical};
+  auto sampler = std::make_shared<common::ColumnSampler>();
+  HistEvaluator evaluator{&ctx, &param_, info_, sampler};
+  evaluator.InitRoot(GradStats{total_gpair_});
+
+  hist_.AllocateHistograms({1});
+  CPUExpandEntry split_root{0, 0};
+  split_root.split.left_sum = {
+      GradientPairPrecise{total_gpair_.GetGrad() / 2, total_gpair_.GetHess() / 2}};
+  split_root.split.right_sum = split_root.split.left_sum;
+  RegTree tree;
+  evaluator.ApplyTreeSplit(split_root, &tree);
+
+  // No order is available since the root is never evaluated.
+  std::vector<CPUExpandEntry> entries{CPUExpandEntry{1, 1}};
+  ASSERT_THROW(evaluator.EvaluateSplits(hist_, cuts_, {ft}, &entries), dmlc::Error);
+}
+
 template <bst_target_t split_targets, bst_target_t targets = split_targets>
 struct EvaluatorTestCase {
   static constexpr bst_target_t kSplitTargets = split_targets;
@@ -339,6 +418,25 @@ TYPED_TEST(TestHistEvaluator, PartitionMissing) {
     EXPECT_EQ(mixed.right_sum.at(1), GradientPairPrecise(-4.0, 2.0));
     this->CheckApply();
   }
+}
+
+TYPED_TEST(TestHistEvaluator, PartitionCatOrderTree) {
+  // The order is computed with the root node, so it's the same as the per-node one.
+  std::vector<std::vector<GradientPairPrecise>> const hist{{{-3.0, 1.0}, {-3.0, 1.0}, {-1.0, 1.0}},
+                                                           {{-3.0, 1.0}, {-3.0, 1.0}, {-2.0, 1.0}}};
+  std::vector<GradientPairPrecise> const missing{{-3.0, 1.0}, {-2.0, 1.0}};
+  auto per_node = this->Evaluate(hist, missing);
+  auto const &per_tree = this->Evaluate(hist, missing, {{"cat_order", "tree"}});
+  ASSERT_TRUE(per_tree.is_cat);
+  EXPECT_GT(per_tree.loss_chg, 0.0f);
+  EXPECT_EQ(per_tree.loss_chg, per_node.loss_chg);
+  EXPECT_EQ(per_tree.DefaultLeft(), per_node.DefaultLeft());
+  EXPECT_EQ(per_tree.cat_bits, per_node.cat_bits);
+  for (bst_target_t t = 0; t < this->kSplitTargets; ++t) {
+    EXPECT_EQ(per_tree.left_sum.at(t), per_node.left_sum.at(t));
+    EXPECT_EQ(per_tree.right_sum.at(t), per_node.right_sum.at(t));
+  }
+  this->CheckApply();
 }
 
 TYPED_TEST(TestHistEvaluator, PartitionParentWeight) {

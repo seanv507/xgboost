@@ -13,22 +13,23 @@
 #include <utility>    // for move
 #include <vector>     // for vector
 
-#include "../../common/categorical.h"  // for CatBitField
-#include "../../common/common.h"       // for DivRoundUp
-#include "../../common/hist_util.h"    // for GHistRow, HistogramCuts
-#include "../../common/linalg_op.h"    // for cbegin, cend, begin
-#include "../../common/random.h"       // for ColumnSampler
-#include "../constraints.h"            // for FeatureInteractionConstraintHost
-#include "../param.h"                  // for TrainParam
-#include "../split_evaluator.h"        // for TreeEvaluator
-#include "../split_gain.h"             // for ThresholdLossChange
-#include "expand_entry.h"              // for CPUExpandEntry
-#include "hist_cache.h"                // for BoundedHistCollection
-#include "scan_bins.h"                 // for ReverseBin, PartitionScanSize, PartitionRightSize
-#include "xgboost/base.h"              // for bst_node_t, bst_target_t, bst_feature_t
-#include "xgboost/context.h"           // for Context
-#include "xgboost/linalg.h"            // for Constants, Vector
-#include "xgboost/tree_model.h"        // for RegTree
+#include "../../common/categorical.h"      // for CatBitField
+#include "../../common/common.h"           // for DivRoundUp
+#include "../../common/hist_util.h"        // for GHistRow, HistogramCuts
+#include "../../common/linalg_op.h"        // for cbegin, cend, begin
+#include "../../common/random.h"           // for ColumnSampler
+#include "../../common/threading_utils.h"  // for ParallelFor
+#include "../constraints.h"                // for FeatureInteractionConstraintHost
+#include "../param.h"                      // for TrainParam
+#include "../split_evaluator.h"            // for TreeEvaluator
+#include "../split_gain.h"                 // for ThresholdLossChange
+#include "expand_entry.h"                  // for CPUExpandEntry
+#include "hist_cache.h"                    // for BoundedHistCollection
+#include "scan_bins.h"                     // for ReverseBin, PartitionScanSize, PartitionRightSize
+#include "xgboost/base.h"                  // for bst_node_t, bst_target_t, bst_feature_t
+#include "xgboost/context.h"               // for Context
+#include "xgboost/linalg.h"                // for Constants, Vector
+#include "xgboost/tree_model.h"            // for RegTree
 
 namespace xgboost::tree {
 /** @brief CPU histogram split evaluation for scalar and vector tree candidates. */
@@ -42,8 +43,93 @@ class HistEvaluator {
   FeatureInteractionConstraintHost interaction_constraints_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
   Context const *ctx_;
+  // Bin order of the partition-based categorical features computed from the root node,
+  // used by `cat_order=tree`. Feature `f` owns the range [cut_ptr[f], cut_ptr[f + 1]) and
+  // stores bin indices local to the feature. Reset by `InitRoot` for each tree.
+  std::vector<std::size_t> cat_order_;
 
  private:
+  /**
+   * @brief Sort the bins of a categorical feature for partition-based splits, so that a
+   *        partition of the categories becomes contiguous.
+   *
+   * @param node_hist     Histograms of a single node for all targets.
+   * @param parent_weight Weight of the node used for projection. Empty for a single target.
+   * @param sorted_idx    Output, bin indices local to the feature.
+   */
+  void SortCatBins(TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator,
+                   common::HistogramCuts const &cut, bst_feature_t fidx,
+                   common::Span<common::ConstGHistRow const> node_hist,
+                   std::vector<float> const &parent_weight,
+                   common::Span<std::size_t> sorted_idx) const {
+    auto f_begin = cut.Ptrs()[fidx];
+    auto n_bins = sorted_idx.size();
+    auto n_split_targets = node_hist.size();
+    std::vector<double> scores(n_bins);
+    for (std::size_t bin_idx = 0; bin_idx < n_bins; ++bin_idx) {
+      auto bin = f_begin + bin_idx;
+      if (n_split_targets == 1) {
+        scores[bin_idx] = evaluator.CalcWeightCat(node_hist[0][bin]);
+        continue;
+      }
+      // s_c = w_p^T w_c. Since we care only about the ordering, no need to divide the norm.
+      double sc = 0.0;
+      for (std::size_t t = 0; t < n_split_targets; ++t) {
+        sc += parent_weight[t] * evaluator.CalcWeightCat(node_hist[t][bin]);
+      }
+      scores[bin_idx] = sc;
+    }
+
+    std::iota(sorted_idx.begin(), sorted_idx.end(), 0ul);
+    std::stable_sort(sorted_idx.begin(), sorted_idx.end(),
+                     [&](std::size_t l, std::size_t r) { return scores[l] < scores[r]; });
+  }
+
+  // Multi-target categories are sorted by their projection onto the parent weight.
+  [[nodiscard]] std::vector<float> CalcParentWeightCat(
+      TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator,
+      linalg::VectorView<GradientPairPrecise const> parent_sum) const {
+    auto n_split_targets = parent_sum.Size();
+    std::vector<float> parent_weight(n_split_targets == 1 ? 0 : n_split_targets);
+    for (std::size_t t = 0; t < parent_weight.size(); ++t) {
+      parent_weight[t] = evaluator.CalcWeightCat(parent_sum(t));
+    }
+    return parent_weight;
+  }
+
+  /**
+   * @brief Order the bins of all partition-based categorical features using the root
+   *        histogram, used by `cat_order=tree`.
+   *
+   * All features are ordered regardless of the column sampling since the child nodes can
+   * sample different features than the root.
+   */
+  void InitCatOrder(TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator,
+                    common::Span<const BoundedHistCollection *> hist,
+                    common::HistogramCuts const &cut,
+                    common::Span<FeatureType const> feature_types) {
+    auto const &cut_ptr = cut.Ptrs();
+    std::vector<common::ConstGHistRow> root_hist;
+    for (auto t_hist : hist) {
+      root_hist.emplace_back((*t_hist)[RegTree::kRoot]);
+    }
+    auto root_weight =
+        this->CalcParentWeightCat(evaluator, stats_.Slice(RegTree::kRoot, linalg::All()));
+
+    cat_order_.resize(cut.TotalBins());
+    common::ParallelFor(cut.NumFeatures(), ctx_->Threads(), [&](bst_feature_t fidx) {
+      if (!common::IsCat(feature_types, fidx)) {
+        return;
+      }
+      auto n_bins = cut_ptr[fidx + 1] - cut_ptr[fidx];
+      if (common::UseOneHot(n_bins, param_->max_cat_to_onehot)) {
+        return;
+      }
+      auto sorted_idx = common::Span<std::size_t>{cat_order_}.subspan(cut_ptr[fidx], n_bins);
+      this->SortCatBins(evaluator, cut, fidx, root_hist, root_weight, sorted_idx);
+    });
+  }
+
   // Enumerate/Scan the split values of specific feature
   template <bst_bin_t d_step, bool kSingleTarget>
   bool EnumerateSplitImpl(common::HistogramCuts const &cut, bst_feature_t fidx,
@@ -325,6 +411,19 @@ class HistEvaluator {
     }
 
     auto evaluator = tree_evaluator_.GetEvaluator();
+
+    bool const cat_order_per_tree = param_->cat_order == TrainParam::kTree;
+    if (cat_order_per_tree && !feature_types.empty()) {
+      bool has_root = std::any_of(entries.cbegin(), entries.cend(),
+                                  [](CPUExpandEntry const &e) { return e.nid == RegTree::kRoot; });
+      if (has_root) {
+        this->InitCatOrder(evaluator, hist, cut, feature_types);
+      }
+      // The root is always evaluated first. Otherwise there's no order to reuse.
+      CHECK_EQ(cat_order_.size(), static_cast<std::size_t>(cut.TotalBins()))
+          << "The root node must be evaluated before the other nodes when `cat_order=tree`.";
+    }
+
     common::ParallelFor2d(
         space, n_threads,
         common::WithWorker([&](std::size_t nidx_in_set, common::Range1d r, common::Worker worker) {
@@ -342,11 +441,7 @@ class HistEvaluator {
             node_hist[t] = (*hist[t])[entry->nid];
           }
           auto features_set = features[nidx_in_set]->ConstHostSpan();
-          // Multi-target categories are sorted by their projection onto the parent weight.
-          std::vector<float> parent_weight(n_split_targets == 1 ? 0 : n_split_targets);
-          for (std::size_t t = 0; t < parent_weight.size(); ++t) {
-            parent_weight[t] = evaluator.CalcWeightCat(parent_sum(t));
-          }
+          auto parent_weight = this->CalcParentWeightCat(evaluator, parent_sum);
 
           for (auto fidx_in_set = r.begin(); fidx_in_set < r.end(); fidx_in_set++) {
             auto fidx = features_set[fidx_in_set];
@@ -376,25 +471,18 @@ class HistEvaluator {
             }
 
             // Partition split
-            std::vector<double> scores(n_bins);
-            for (std::size_t bin_idx = 0; bin_idx < n_bins; ++bin_idx) {
-              auto bin = cut_ptr[fidx] + bin_idx;
-              if (n_split_targets == 1) {
-                scores[bin_idx] = evaluator.CalcWeightCat(node_hist[0][bin]);
-                continue;
-              }
-              // s_c = w_p^T w_c. Since we care only about the ordering, no need to divide the norm.
-              double sc = 0.0;
-              for (std::size_t t = 0; t < n_split_targets; ++t) {
-                sc += parent_weight[t] * evaluator.CalcWeightCat(node_hist[t][bin]);
-              }
-              scores[bin_idx] = sc;
+            std::vector<std::size_t> node_sorted_idx;
+            common::Span<std::size_t const> sorted_idx;
+            if (cat_order_per_tree) {
+              // Reuse the order computed from the root node.
+              sorted_idx =
+                  common::Span<std::size_t const>{cat_order_}.subspan(cut_ptr[fidx], n_bins);
+            } else {
+              node_sorted_idx.resize(n_bins);
+              this->SortCatBins(evaluator, cut, fidx, node_hist, parent_weight,
+                                common::Span<std::size_t>{node_sorted_idx});
+              sorted_idx = common::Span<std::size_t const>{node_sorted_idx};
             }
-
-            std::vector<size_t> sorted_idx(n_bins);
-            std::iota(sorted_idx.begin(), sorted_idx.end(), 0ul);
-            std::stable_sort(sorted_idx.begin(), sorted_idx.end(),
-                             [&](std::size_t l, std::size_t r) { return scores[l] < scores[r]; });
 
             this->EnumeratePart<+1, kSingleTarget>(cut, sorted_idx, node_hist, fidx, parent_sum,
                                                    parent_gain, entry->nid, evaluator, best);
@@ -424,6 +512,7 @@ class HistEvaluator {
     auto n_split_targets = root_sum.Size();
     stats_ = linalg::Constant(ctx_, GradientPairPrecise{}, 1, n_split_targets);
     gain_.resize(1);
+    cat_order_.clear();
 
     linalg::Vector<float> weight({n_split_targets}, ctx_->Device());
     auto evaluator = tree_evaluator_.GetEvaluator();

@@ -7,6 +7,8 @@
 #include <bitset>     // for bitset
 #include <cmath>      // for isnan
 #include <cstdint>    // for uint32_t
+#include <limits>     // for numeric_limits
+#include <numeric>    // for iota
 #include <string>     // for to_string
 #include <utility>    // for move
 #include <vector>     // for vector
@@ -612,5 +614,90 @@ TEST_F(TestPartitionBasedSplit, GpuHist) {
   std::vector<GradientPairPrecise> hist(node_hist.cbegin(), node_hist.cend());
   auto r = eval.EvaluateOne({0, total_gpair_, hist}, {0});
   ASSERT_NEAR(r.entry.split.loss_chg, best_score_, 1e-2);
+}
+
+TEST_F(TestPartitionBasedSplit, GpuHistCatOrderTree) {
+  auto ctx = MakeCUDACtx(0);
+  param_.UpdateAllowUnknown(Args{{"cat_order", "tree"}});
+  EvalHelper helper{&ctx, param_, cuts_, {kCat}};
+  auto node_hist = hist_[0];
+  std::vector<GradientPairPrecise> root_hist(node_hist.cbegin(), node_hist.cend());
+
+  // Two children with different histograms, evaluated in the same batch.
+  SimpleLCG lcg;
+  lcg.Seed(7);
+  SimpleRealUniformDistribution<double> grad_dist{-4.0, 4.0};
+  SimpleRealUniformDistribution<double> hess_dist{0.5, 4.0};
+  std::vector<Node> children;
+  for (bst_node_t nidx : {1, 2}) {
+    std::vector<GradientPairPrecise> hist(n_bins_);
+    GradientPairPrecise sum;
+    for (auto& e : hist) {
+      e = GradientPairPrecise{grad_dist(&lcg), hess_dist(&lcg)};
+      sum += e;
+    }
+    children.emplace_back(nidx, sum, hist);
+    children.back().parent = 0;
+  }
+
+  // No order is available before the root is evaluated.
+  ASSERT_THROW(helper.Evaluate(children, {0}), dmlc::Error);
+
+  // The order is computed with the root node, so it's the same as the per-node one.
+  auto root = helper.EvaluateOne({0, total_gpair_, root_hist}, {0});
+  ASSERT_NEAR(root.entry.split.loss_chg, best_score_, 1e-2);
+
+  TreeEvaluator tree_evaluator{param_, 1, DeviceOrd::CPU(), 1u};
+  auto eval = tree_evaluator.GetEvaluator();
+  std::vector<std::size_t> root_order(n_bins_);
+  std::iota(root_order.begin(), root_order.end(), 0);
+  std::stable_sort(root_order.begin(), root_order.end(), [&](std::size_t l, std::size_t r) {
+    return eval.CalcWeightCat(root_hist[l]) < eval.CalcWeightCat(root_hist[r]);
+  });
+
+  // The candidates are limited to the partitions that are contiguous in the root order.
+  auto results = helper.Evaluate(children, {0});
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    auto const& hist = children[i].histogram;
+    auto sum = children[i].parent_sum.front();
+    auto nidx = children[i].nidx;
+    auto parent_gain = eval.CalcGain(nidx, param_, GradStats{sum});
+    auto score = [&](GradientPairPrecise const& child) {
+      return eval.CalcSplitGain(param_, nidx, 0, GradStats{child}, GradStats{sum - child}) -
+             parent_gain;
+    };
+    float best = -std::numeric_limits<float>::infinity();
+    GradientPairPrecise prefix;
+    for (std::size_t k = 0; k + 1 < n_bins_; ++k) {
+      prefix += hist[root_order[k]];
+      best = std::max(best, score(prefix));
+    }
+    ASSERT_TRUE(results[i].entry.split.IsCategorical());
+    ASSERT_NEAR(results[i].entry.split.loss_chg, best, 1e-2);
+
+    // The stored categories should match the reported gain. Category 0 is the highest bit.
+    GradientPairPrecise chosen;
+    for (std::size_t c = 0; c < n_bins_; ++c) {
+      if (results[i].cats.test(31 - c)) {
+        chosen += hist[c];
+      }
+    }
+    ASSERT_NEAR(score(chosen), results[i].entry.split.loss_chg, 1e-2);
+  }
+
+  // The order must not leak into the next tree.
+  auto shared = helper.Shared();
+  helper.evaluator.Reset(&ctx, shared.feature_segments, shared.n_total_bins_per_target,
+                         shared.feature_types, true, param_, 1);
+  ASSERT_THROW(helper.Evaluate(children, {0}), dmlc::Error);
+}
+
+TEST(GpuHist, MultiTargetCatOrderTree) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = MultiTargetParam(Args{{"max_cat_to_onehot", "1"}, {"cat_order", "tree"}});
+  auto make = [&] {
+    EvalHelper{&ctx, param, {0, 3}, {0, 1, 2}, {kCat}, 2};
+  };
+  ASSERT_THROW(make(), dmlc::Error);
 }
 }  // namespace xgboost::tree

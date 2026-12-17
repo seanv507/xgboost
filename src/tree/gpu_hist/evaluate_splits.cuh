@@ -64,6 +64,11 @@ struct EvaluateSplitSharedInputs {
   [[nodiscard]] XGBOOST_DEVICE bst_bin_t FeatureBins(bst_feature_t fidx) const {
     return this->feature_segments[fidx + 1] - this->feature_segments[fidx];
   }
+  // Offset of a node in the sorted index. With `cat_order=tree`, all nodes share the order
+  // sorted at the root.
+  [[nodiscard]] XGBOOST_DEVICE std::size_t SortedIdxOffset(std::size_t nidx_in_set) const {
+    return this->param.cat_order_per_tree ? 0 : nidx_in_set * this->n_total_bins_per_target;
+  }
   [[nodiscard]] XGBOOST_DEVICE SplitKind FeatSplitKind(bst_feature_t fidx) const {
     if (!this->IsCategorical(fidx)) {
       return SplitKind::kNumerical;
@@ -136,8 +141,11 @@ class GPUHistEvaluator {
   // Host copies of node weights and categories for the scalar tree.
   std::vector<float> h_node_weights_;
   std::vector<CatWordT, CatAlloc> h_split_cats_;
-  // Node-local bin indices sorted by the category score, used by partition-based splits.
+  // Node-local bin indices sorted by the category score, used by partition-based splits. With
+  // `cat_order=tree`, it holds a single order sorted at the root, shared by all nodes.
   dh::DeviceUVector<bst_bin_t> sorted_idx_;
+  // Whether `sorted_idx_` holds the order of the current tree. Used by `cat_order=tree`.
+  bool tree_order_ready_{false};
   // Feature index for each bin. Empty when no feature needs partition-based evaluation.
   dh::DeviceUVector<bst_feature_t> feature_idx_;
 

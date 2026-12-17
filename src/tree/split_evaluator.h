@@ -55,6 +55,8 @@ struct EvalParam {
   float max_delta_step;
   std::uint32_t max_cat_to_onehot;
   bst_bin_t max_cat_threshold;
+  // Whether the category ordering is shared by all nodes in a tree, see TrainParam::CatOrder.
+  bool cat_order_per_tree;
 
   EvalParam() = default;
 
@@ -64,7 +66,8 @@ struct EvalParam {
         reg_alpha(param.reg_alpha),
         max_delta_step(param.max_delta_step),
         max_cat_to_onehot{param.max_cat_to_onehot},
-        max_cat_threshold{param.max_cat_threshold} {}
+        max_cat_threshold{param.max_cat_threshold},
+        cat_order_per_tree{param.cat_order == TrainParam::kTree} {}
 };
 
 class TreeEvaluator {

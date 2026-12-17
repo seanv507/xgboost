@@ -57,6 +57,9 @@ struct EvalParam {
   bst_bin_t max_cat_threshold;
   // Whether the category ordering is shared by all nodes in a tree, see TrainParam::CatOrder.
   bool cat_order_per_tree;
+  // L2 regularization applied only to the hessian used for ordering categories, see
+  // TrainParam::cat_reg_lambda.
+  float cat_reg_lambda;
 
   EvalParam() = default;
 
@@ -67,7 +70,8 @@ struct EvalParam {
         max_delta_step(param.max_delta_step),
         max_cat_to_onehot{param.max_cat_to_onehot},
         max_cat_threshold{param.max_cat_threshold},
-        cat_order_per_tree{param.cat_order == TrainParam::kTree} {}
+        cat_order_per_tree{param.cat_order == TrainParam::kTree},
+        cat_reg_lambda{param.cat_reg_lambda} {}
 };
 
 class TreeEvaluator {
@@ -307,18 +311,20 @@ class TreeEvaluator {
     }
 
     /**
-     * @brief Unregularized weight -G/H used to sort categories for partition-based splits.
+     * @brief Weight -G/(H + cat_reg_lambda) used to sort categories for partition-based splits.
      *
      * Regularization and weight bounds apply to each child as a whole, not to individual
-     * categories. With a single target, some optimal partition is a threshold on -G/H.
+     * categories. With a single target, some optimal partition is a threshold on -G/H. The
+     * opt-in `cat_reg_lambda` gives up this guarantee to shrink the scores of categories with
+     * a small Hessian, it doesn't affect the weight or the gain of the children.
      */
     template <typename GradientSumT, split_impl::EnableScaGrad<GradientSumT> = 0>
-    XGBOOST_DEVICE float CalcWeightCat(GradientSumT const& stats) const {
+    XGBOOST_DEVICE float CalcWeightCat(ParamT const& param, GradientSumT const& stats) const {
       // Categories absent from the node have empty bins. Avoid NaN keys, which break sorting.
       if (stats.GetHess() <= 0) {
         return 0.0f;
       }
-      return static_cast<float>(-stats.GetGrad() / stats.GetHess());
+      return static_cast<float>(-stats.GetGrad() / (stats.GetHess() + param.cat_reg_lambda));
     }
 
     // Gain given weight

@@ -652,7 +652,7 @@ TEST_F(TestPartitionBasedSplit, GpuHistCatOrderTree) {
   std::vector<std::size_t> root_order(n_bins_);
   std::iota(root_order.begin(), root_order.end(), 0);
   std::stable_sort(root_order.begin(), root_order.end(), [&](std::size_t l, std::size_t r) {
-    return eval.CalcWeightCat(root_hist[l]) < eval.CalcWeightCat(root_hist[r]);
+    return eval.CalcWeightCat(param_, root_hist[l]) < eval.CalcWeightCat(param_, root_hist[r]);
   });
 
   // The candidates are limited to the partitions that are contiguous in the root order.
@@ -699,5 +699,25 @@ TEST(GpuHist, MultiTargetCatOrderTree) {
     EvalHelper{&ctx, param, {0, 3}, {0, 1, 2}, {kCat}, 2};
   };
   ASSERT_THROW(make(), dmlc::Error);
+}
+
+// See the CPU test for the expected splits.
+TEST(GpuHist, PartitionCatRegLambda) {
+  auto ctx = MakeCUDACtx(0);
+  for (bst_target_t n_targets : {1, 2}) {
+    Node node{0, {-7.0, 2.25}, {{-4.0, 1.0}, {-3.0, 0.25}, {0.0, 1.0}}};
+    auto evaluate = [&](Args args) {
+      auto param = MultiTargetParam(Args{{"max_cat_to_onehot", "1"}});
+      param.UpdateAllowUnknown(args);
+      EvalHelper eval{&ctx, param, {0, 3}, {0, 1, 2}, {kCat}, n_targets};
+      return eval.EvaluateOne(node, {0});
+    };
+    auto baseline = evaluate({});
+    EXPECT_NEAR(baseline.entry.split.loss_chg, 22.222222f * n_targets, 1e-3);
+    EXPECT_EQ(baseline.cats, std::bitset<32>("10100000000000000000000000000000"));
+    auto smoothed = evaluate({{"cat_reg_lambda", "1000"}});
+    EXPECT_NEAR(smoothed.entry.split.loss_chg, 17.422222f * n_targets, 1e-3);
+    EXPECT_EQ(smoothed.cats, std::bitset<32>("00100000000000000000000000000000"));
+  }
 }
 }  // namespace xgboost::tree

@@ -352,6 +352,18 @@ These parameters are only used for training with categorical data. See
   - Currently not supported by the multi-target GPU tree builder with partition-based
     splits.
 
+* ``cat_reg_lambda`` [default= ``0.0``]
+
+  .. versionadded:: 3.5.0
+
+  - L2 regularization term, added only to the hessian used for ordering categories in
+    partition-based splits. Categories are sorted by ``-G / (H + cat_reg_lambda)``, where
+    ``G`` and ``H`` are the gradient and hessian sums of a category. The order doesn't
+    depend on ``reg_lambda``, and ``cat_reg_lambda`` doesn't affect the real leaf weight or
+    gain. Increasing it shrinks the sort statistic of categories with a small hessian sum
+    toward zero, which stabilizes the resulting category order for high-cardinality features
+    with many sparsely-populated categories. Used only by partition-based splits.
+
 Additional dropout parameters for tree boosters
 ================================================
 

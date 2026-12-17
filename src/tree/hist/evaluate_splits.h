@@ -69,13 +69,13 @@ class HistEvaluator {
     for (std::size_t bin_idx = 0; bin_idx < n_bins; ++bin_idx) {
       auto bin = f_begin + bin_idx;
       if (n_split_targets == 1) {
-        scores[bin_idx] = evaluator.CalcWeightCat(node_hist[0][bin]);
+        scores[bin_idx] = evaluator.CalcWeightCat(*param_, node_hist[0][bin]);
         continue;
       }
       // s_c = w_p^T w_c. Since we care only about the ordering, no need to divide the norm.
       double sc = 0.0;
       for (std::size_t t = 0; t < n_split_targets; ++t) {
-        sc += parent_weight[t] * evaluator.CalcWeightCat(node_hist[t][bin]);
+        sc += parent_weight[t] * evaluator.CalcWeightCat(*param_, node_hist[t][bin]);
       }
       scores[bin_idx] = sc;
     }
@@ -92,7 +92,7 @@ class HistEvaluator {
     auto n_split_targets = parent_sum.Size();
     std::vector<float> parent_weight(n_split_targets == 1 ? 0 : n_split_targets);
     for (std::size_t t = 0; t < parent_weight.size(); ++t) {
-      parent_weight[t] = evaluator.CalcWeightCat(parent_sum(t));
+      parent_weight[t] = evaluator.CalcWeightCat(*param_, parent_sum(t));
     }
     return parent_weight;
   }

@@ -102,11 +102,12 @@ common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
       auto rounding = shared.roundings[t];
       auto child = rounding.ToFloatingPoint(input.histogram[t * n_total_bins + bin_idx]);
       if (n_split_targets == 1) {
-        score = evaluator.CalcWeightCat(child);
+        score = evaluator.CalcWeightCat(shared.param, child);
       } else {
         // Project the child weight onto the parent weight.
         auto parent = rounding.ToFloatingPoint(input.parent_sum[t]);
-        score += evaluator.CalcWeightCat(parent) * evaluator.CalcWeightCat(child);
+        score += evaluator.CalcWeightCat(shared.param, parent) *
+                 evaluator.CalcWeightCat(shared.param, child);
       }
     }
     d_keys[k] = cuda::std::make_tuple(global_bin_idx, score);

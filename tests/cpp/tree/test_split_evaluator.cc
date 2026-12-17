@@ -169,4 +169,28 @@ TEST(TreeEvaluator, ConstrainedVectorGainWithZeroHessianTarget) {
   // Raw explicit gains include both regularized leaves: -4/9 + 16/9 = 4/3.
   EXPECT_NEAR(evaluator.CalcSplitGain(param, 0, 0, h_left, h_right), 4.0 / 3.0, kRtEps);
 }
+
+TEST(TreeEvaluator, CalcWeightCatRegLambda) {
+  GradStats stats{8.0, 2.0};
+  // The sort statistic depends on cat_reg_lambda, but not on the other regularization.
+  auto calc = [](GradStats const& stats, Args args) {
+    TrainParam param;
+    param.UpdateAllowUnknown(
+        Args{{"reg_lambda", "1"}, {"reg_alpha", "1"}, {"max_delta_step", "1"}});
+    param.UpdateAllowUnknown(args);
+    TreeEvaluator tree_evaluator{param, 1, DeviceOrd::CPU(), 1u};
+    auto weight = tree_evaluator.GetEvaluator().CalcWeightCat(param, stats);
+    // The GPU parameter must carry the same value.
+    EXPECT_EQ(tree_evaluator.GetEvaluator<EvalParam>().CalcWeightCat(EvalParam{param}, stats),
+              weight);
+    return weight;
+  };
+  // Unregularized -G/H by default.
+  EXPECT_EQ(calc(stats, {}), -4.0f);
+  // -G/(H + cat_reg_lambda) = -8/(2 + 3)
+  EXPECT_FLOAT_EQ(calc(stats, {{"cat_reg_lambda", "3"}}), -8.0f / 5.0f);
+  // Empty bins have a neutral score.
+  EXPECT_EQ(calc(GradStats{0.0, 0.0}, {}), 0.0f);
+  EXPECT_EQ(calc(GradStats{0.0, 0.0}, {{"cat_reg_lambda", "3"}}), 0.0f);
+}
 }  // namespace xgboost::tree

@@ -144,7 +144,7 @@ TEST_F(TestPartitionBasedSplit, CPUHistCatOrderTree) {
   std::vector<std::size_t> root_order(n_bins_);
   std::iota(root_order.begin(), root_order.end(), 0);
   std::stable_sort(root_order.begin(), root_order.end(), [&](std::size_t l, std::size_t r) {
-    return eval.CalcWeightCat(root_hist[l]) < eval.CalcWeightCat(root_hist[r]);
+    return eval.CalcWeightCat(param_, root_hist[l]) < eval.CalcWeightCat(param_, root_hist[r]);
   });
   auto parent_gain = eval.CalcGain(1, param_, GradStats{child_sum});
   float best_child_score = -std::numeric_limits<float>::infinity();
@@ -178,6 +178,51 @@ TEST_F(TestPartitionBasedSplit, CPUHistCatOrderTreeNoRoot) {
   // No order is available since the root is never evaluated.
   std::vector<CPUExpandEntry> entries{CPUExpandEntry{1, 1}};
   ASSERT_THROW(evaluator.EvaluateSplits(hist_, cuts_, {ft}, &entries), dmlc::Error);
+}
+
+TEST_F(TestPartitionBasedSplit, CPUHistCatRegLambda) {
+  Context ctx;
+  auto root_hist = hist_[0];
+  param_.UpdateAllowUnknown(Args{{"cat_reg_lambda", "1e6"}});
+
+  // As cat_reg_lambda grows, CalcWeightCat's sort key (-grad / (hess + cat_reg_lambda))
+  // converges to ascending order by -sum_grad, i.e. descending sum_grad, since the
+  // hessian's contribution to the denominator becomes negligible next to it. This is
+  // verified independently of the partition search below.
+  TreeEvaluator te{param_, 1, DeviceOrd::CPU(), 1u};
+  auto eval = te.GetEvaluator();
+
+  std::vector<std::size_t> lambda_order(n_bins_), grad_order(n_bins_);
+  std::iota(lambda_order.begin(), lambda_order.end(), 0);
+  std::iota(grad_order.begin(), grad_order.end(), 0);
+  std::stable_sort(lambda_order.begin(), lambda_order.end(), [&](std::size_t l, std::size_t r) {
+    return eval.CalcWeightCat(param_, root_hist[l]) < eval.CalcWeightCat(param_, root_hist[r]);
+  });
+  std::stable_sort(grad_order.begin(), grad_order.end(), [&](std::size_t l, std::size_t r) {
+    return root_hist[l].GetGrad() > root_hist[r].GetGrad();
+  });
+  ASSERT_EQ(lambda_order, grad_order);
+
+  // Integration check: EvaluateSplits with the large cat_reg_lambda finds the best prefix
+  // of the grad-only order above, independently computable from the fixture's histogram.
+  std::vector<FeatureType> ft{FeatureType::kCategorical};
+  auto sampler = std::make_shared<common::ColumnSampler>();
+  HistEvaluator evaluator{&ctx, &param_, info_, sampler};
+  evaluator.InitRoot(GradStats{total_gpair_});
+  std::vector<CPUExpandEntry> entries(1);
+  evaluator.EvaluateSplits(hist_, cuts_, {ft}, &entries);
+
+  auto parent_gain = eval.CalcGain(0, param_, GradStats{total_gpair_});
+  float expected_score = -std::numeric_limits<float>::infinity();
+  GradientPairPrecise prefix;
+  for (std::size_t i = 0; i + 1 < n_bins_; ++i) {
+    prefix += root_hist[grad_order[i]];
+    auto rest = total_gpair_ - prefix;
+    auto score = eval.CalcSplitGain(param_, 0, 0, GradStats{prefix}, GradStats{rest}) - parent_gain;
+    expected_score = std::max(expected_score, score);
+  }
+  ASSERT_TRUE(entries.front().split.is_cat);
+  ASSERT_NEAR(entries.front().split.loss_chg, expected_score, 1e-4);
 }
 
 template <bst_target_t split_targets, bst_target_t targets = split_targets>
@@ -465,5 +510,20 @@ TYPED_TEST(TestHistEvaluator, PartitionUnregularizedOrder) {
       this->Evaluate({{{-4.0, 1.0}, {-2.0, 3.0}, {-1.0, 1.0}}}, {}, {{"reg_lambda", "2"}});
   EXPECT_NEAR(split.loss_chg, 0.05f * this->kSplitTargets, kRtEps);
   this->CheckCategories({false, true, false});
+}
+
+TYPED_TEST(TestHistEvaluator, PartitionCatRegLambda) {
+  // -G/H sorts the categories as (2, 0, 1), and the best split isolates category 1:
+  // 3^2/0.25 + 4^2/2 - 7^2/2.25. With a large cat_reg_lambda, the order approaches the one
+  // of -G, which is (2, 1, 0). Category 1 can no longer be isolated and the best split is
+  // 0 + 7^2/1.25 - 7^2/2.25. The gain itself is not regularized.
+  std::vector<std::vector<GradientPairPrecise>> const hist{{{-4.0, 1.0}, {-3.0, 0.25}, {0.0, 1.0}}};
+  auto const &baseline = this->Evaluate(hist);
+  EXPECT_NEAR(baseline.loss_chg, 22.222222f * this->kSplitTargets, 1e-4);
+  this->CheckCategories({true, false, true});
+  auto const &smoothed = this->Evaluate(hist, {}, {{"cat_reg_lambda", "1000"}});
+  EXPECT_NEAR(smoothed.loss_chg, 17.422222f * this->kSplitTargets, 1e-4);
+  this->CheckCategories({false, false, true});
+  this->CheckApply();
 }
 }  // namespace xgboost::tree
